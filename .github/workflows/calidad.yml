@@ -1,0 +1,93 @@
+name: Calidad
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pruebas-y-sonar:
+    name: Pruebas, cobertura y SonarCloud
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, pdo_sqlite
+          coverage: pcov
+
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - run: cp .env.example .env && php artisan key:generate
+
+      - name: Pruebas unitarias e integración (quality gate de cobertura >= 70 %)
+        run: vendor/bin/pest --coverage --min=70 --coverage-clover=coverage.xml
+
+      - name: Análisis SonarCloud (espera el quality gate)
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: -Dsonar.qualitygate.wait=true
+
+  e2e-y-lighthouse:
+    name: E2E (Playwright) y Lighthouse
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: dental_citas
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -psecret"
+          --health-interval=10s --health-timeout=5s --health-retries=10
+    env:
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: dental_citas
+      DB_USERNAME: root
+      DB_PASSWORD: secret
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, pdo_mysql
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - run: cp .env.example .env && php artisan key:generate
+      - run: php artisan migrate:fresh --seed --force
+
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+
+      - name: Pruebas E2E
+        run: npx playwright test
+        env:
+          CI: true
+
+      - name: Lighthouse (rendimiento y accesibilidad)
+        run: |
+          php artisan migrate:fresh --seed --force
+          php artisan serve --host=127.0.0.1 --port=8000 &
+          sleep 5
+          npx --yes @lhci/cli@0.14.0 autorun
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reportes-calidad
+          path: |
+            playwright-report
+            lighthouse-report
